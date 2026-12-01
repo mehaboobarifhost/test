@@ -1,56 +1,74 @@
-```
-public static void uploadFileVersion() throws InterruptedException, IOException {
-    //code for add new file version
-    if (exec_container.equals("jenkins")) {
-        CommonFunctions.setFileDetectorToJenkins();
+pipeline {
+
+    agent {
+        ecs {
+
+        }
     }
 
-    String originalFilePath = System.getProperty("user.dir") + "/src/test/java/com/xyz/dam/utils/Images/yyz-Testing_test.pdf";
-    String uploadedFilePath = /* KEEP YOUR ORIGINAL LINE HERE, unchanged */;
-
-    try {
-        Files.copy(Paths.get(originalFilePath), Paths.get(uploadedFilePath));
-        Log.info("File copied to: " + uploadedFilePath);
-    } catch (IOException e) {
-        Log.error("Failed to create directory: " + e.getMessage());
+    parameters {
+        string(name: 'XRAY_CLIENT_ID_CRED', defaultValue: 'xray_xyz_client_id', description: 'Jenkins Secret text credential ID: Xray Client ID')
+        string(name: 'XRAY_CLIENT_SECRET_CRED', defaultValue: 'xray_xyz_client_secret', description: 'Jenkins Secret text credential ID: Xray Client Secret')
+        string(name: 'XRAY_HOST', defaultValue: 'https://eu.xray.cloud.getxray.app', description: 'Xray Cloud host (use the same region for login and upload)')
+        string(name: 'PROJECT_KEY', defaultValue: 'xyz', description: 'Jira space key')
+        string(name: 'TEST_PLAN', defaultValue: '', description: 'Optional xyz Test Plan key, e.g. xyz-123')
+        string(name: 'TEST_KEY', defaultValue: '', description: 'Optional xyz Test key, e.g. xyz-421 (added to the execution with status TODO, no result recorded)')
+        booleanParam(name: 'CREATE_EXECUTION', defaultValue: false, description: 'Also create a Test Execution in the space (creates a real issue - delete it afterwards)')
     }
-    Log.info("originalFilePath " + originalFilePath);
-    Log.info("uploadedFilePath " + uploadedFilePath);
 
-    WebDriver driver = DriverFactory.getInstance().getDriver();
-    JavascriptExecutor js = (JavascriptExecutor) driver;
+    options {
+        timeout(time: 10, unit: 'MINUTES')
+        timestamps()
+    }
 
-    // 1) Open the "Upload New" menu
-    driver.findElement(By.xpath("//button[@data-tracking='interaction:upload:upload-new']")).click();
-    CommonFunctions.waitInMS(5);
+    environment {
 
-    // 2) Block the native file chooser, but remember which <input type=file> the app tries to open
-    js.executeScript(
-        "if(!window.__origInputClick){window.__origInputClick=HTMLInputElement.prototype.click;}" +
-        "HTMLInputElement.prototype.click=function(){" +
-        "  if(this.type==='file'){" +
-        "    this.setAttribute('data-test-file-input','1');" +
-        "    if(!this.isConnected){this.style.display='none';document.body.appendChild(this);}" +
-        "    return;" +
-        "  }" +
-        "  return window.__origInputClick.apply(this,arguments);" +
-        "};");
+    }
 
-    // 3) Click "Upload files": the app sets up the upload, calls input.click(), and our override swallows it
-    driver.findElement(By.xpath("//li[@data-tracking='interaction:upload:select-files']")).click();
-    CommonFunctions.waitInMS(2);
+    stages {
+        stage('Xray check') {
+            steps {
+                withCredentials([
+                    string(credentialsId: params.XRAY_CLIENT_ID_CRED.trim(),     variable: 'xray_client_id'),
+                    string(credentialsId: params.XRAY_CLIENT_SECRET_CRED.trim(), variable: 'xray_client_secret')
+                ]) {
+                    sh '''
+                        set +x
+                        echo "Logging in to $XRAY_HOST ..."
+                        RESP=$(curl -sS -X POST -H "Content-Type: application/json" \
+                          "$XRAY_HOST/api/v2/authenticate" \
+                          --data "{\\"client_id\\":\\"$xray_client_id\\",\\"client_secret\\":\\"$xray_client_secret\\"}")
+                        TOKEN=$(echo "$RESP" | tr -d '"')
 
-    // 4) Send the file to the input the app opened
-    List<WebElement> marked = driver.findElements(By.cssSelector("input[data-test-file-input='1']"));
-    Log.info("File inputs captured by the override: " + marked.size());
-    WebElement fileInput = !marked.isEmpty() ? marked.get(0)
-            : driver.findElement(By.cssSelector("body > input[type='file']"));
-    fileInput.sendKeys(uploadedFilePath);
+                        case "$TOKEN" in
+                          eyJ*) echo "LOGIN OK - got a token (length ${#TOKEN})" ;;
+                          *)    echo "LOGIN FAILED - Xray said: $RESP"; exit 1 ;;
+                        esac
 
-    // 5) Restore the original click behaviour
-    js.executeScript("if(window.__origInputClick){HTMLInputElement.prototype.click=window.__origInputClick;}");
+                        if [ "$CREATE_EXECUTION" = "true" ]; then
+                            echo "Creating a Test Execution in $PROJECT_KEY ..."
+                            jq -n --arg p "$PROJECT_KEY" --arg plan "$TEST_PLAN" --arg key "$TEST_KEY" '
+                              { info: ({project: $p, summary: "Xray connection check - delete me"}
+                                       + (if $plan != "" then {testPlanKey: $plan} else {} end)),
+                                tests: (if $key != "" then [{testKey: $key, status: "TODO"}] else [] end) }
+                            ' > exec_check.json
+                            echo "Request body:"; cat exec_check.json
 
-    Log.info("File Uploaded ");
-    CommonFunctions.waitInMS(20);
+                            curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+                              --data @exec_check.json "$XRAY_HOST/api/v2/import/execution" -o exec_result.json
+                            echo "Xray response:"; cat exec_result.json; echo
+
+                            if jq -e '.key' exec_result.json >/dev/null 2>&1; then
+                                echo "CREATE OK - new Test Execution: $(jq -r '.key' exec_result.json) (delete it in Jira)"
+                            else
+                                echo "CREATE FAILED - see the response above (permission, test plan or project problem)"; exit 1
+                            fi
+                        else
+                            echo "CREATE_EXECUTION is off - login check only."
+                        fi
+                    '''
+                }
+            }
+        }
+    }
 }
-```

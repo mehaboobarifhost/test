@@ -1,1 +1,132 @@
+```
+const fs = require('fs');
+const path = require('path');
 
+function arg(name, def) {
+  const i = process.argv.indexOf('--' + name);
+  return i > -1 && process.argv[i + 1] !== undefined ? process.argv[i + 1] : def;
+}
+const featuresDir = arg('features-dir');
+const outDir = arg('out');
+const project = arg('project', 'XYZ');
+const filter = arg('filter', '');
+if (!featuresDir || !outDir) {
+  console.error('Usage: node features_to_xray_csv.js --features-dir <folder> --out <folder> [--project XYZ] [--filter TEXT]');
+  process.exit(1);
+}
+
+const STEP_RE = /^(Given|When|Then|And|But|\*)\b/i;
+const SCEN_RE = /^(Scenario Outline|Scenario Template|Scenario)\s*:\s*(.*)$/i;
+const titleCase = (s) => s.replace(/\w\S*/g, (w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
+
+function walk(dir) {
+  let out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) out = out.concat(walk(p));
+    else if (e.name.endsWith('.feature')) out.push(p);
+  }
+  return out;
+}
+
+function parseFeature(file) {
+  const lines = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const scenarios = [];
+  let cur = null, pendingTags = [], featureTags = [], inDoc = false, inExamples = false, background = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (inDoc) {
+      cur.steps.push(line);
+      if (line.startsWith('"""') || line.startsWith('```')) inDoc = false;
+      continue;
+    }
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('@')) { pendingTags.push(...line.split(/\s+/)); continue; }
+    if (/^Feature\s*:/i.test(line)) { featureTags = pendingTags; pendingTags = []; continue; }
+    if (/^Background\s*:/i.test(line)) {
+      background = true;
+      cur = { name: '(background)', kind: 'bg', tags: [], steps: [], examples: [] };
+      pendingTags = []; inExamples = false;
+      continue;
+    }
+    const m = line.match(SCEN_RE);
+    if (m) {
+      cur = { name: m[2].trim(), kind: titleCase(m[1]), tags: featureTags.concat(pendingTags), steps: [], examples: [] };
+      scenarios.push(cur);
+      pendingTags = []; inExamples = false;
+      continue;
+    }
+    if (/^(Examples|Scenarios)\s*:/i.test(line) && cur) {
+      inExamples = true; cur.examples.push('Examples:'); cur.tags = cur.tags.concat(pendingTags); pendingTags = [];
+      continue;
+    }
+    if (!cur) continue;
+    if (inExamples && line.startsWith('|')) cur.examples.push(line);
+    else if (line.startsWith('|')) cur.steps.push(line);
+    else if (STEP_RE.test(line)) { cur.steps.push(line); if (line.startsWith('"""') || line.endsWith('"""')) inDoc = true; }
+    else if (line.startsWith('"""') || line.startsWith('```')) { cur.steps.push(line); inDoc = true; }
+    else cur.steps.push(line);
+  }
+  return { scenarios: scenarios.filter((s) => s.kind !== 'bg'), background };
+}
+
+// Tags -> Jira labels (spaces are not allowed in labels). Old issue-key tags such as
+// @YYY-10771 are KEPT as labels (e.g. YYY-10771) so the new test can be traced back to the
+// old one. Pass --drop-key-labels to leave them out.
+const KEY_TAG = /^@?(TEST_|REQ_)?[A-Z][A-Z0-9]+-\d+$/i;
+const dropKeyLabels = process.argv.includes('--drop-key-labels');
+// Every imported test also gets an extra label (default "imported") so it can be filtered later.
+// Change it with --import-label <name>, or turn it off with --import-label none.
+const li = process.argv.indexOf('--import-label');
+const importLabel = li > -1 && process.argv[li + 1] ? process.argv[li + 1] : 'imported';
+const toLabels = (tags) => [...new Set(tags.filter((t) => !(dropKeyLabels && KEY_TAG.test(t)))
+  .map((t) => t.replace(/^@/, '').replace(/\s+/g, '_')).filter(Boolean)
+  .concat(importLabel.toLowerCase() === 'none' ? [] : [importLabel]))];
+
+const definition = (sc) => sc.steps.join('\n') + (sc.examples.length ? '\n\n' + sc.examples.join('\n') : '');
+
+// CSV helpers: quote a cell when it has the delimiter, a quote or a line break
+const cell = (v, delim) => {
+  const s = String(v);
+  return /["\r\n]/.test(s) || s.includes(delim) ? '"' + s.replace(/"/g, '""') + '"' : s;
+};
+const row = (arr, delim) => arr.map((c) => cell(c, delim)).join(delim);
+
+const files = walk(featuresDir).filter((f) => !filter || f.includes(filter)).sort();
+if (!files.length) { console.error('No .feature files found'); process.exit(1); }
+
+fs.mkdirSync(outDir, { recursive: true });
+const rows = [], mapping = [], warnings = [];
+let n = 0;
+for (const f of files) {
+  const { scenarios, background } = parseFeature(f);
+  const rel = path.relative(featuresDir, f).split(path.sep).join('/');
+  if (background) warnings.push(`${rel}: has a Background - its steps are NOT included in the tests`);
+  for (const sc of scenarios) {
+    n++;
+    if (!sc.steps.length) warnings.push(`${rel}: scenario "${sc.name}" has no steps`);
+    rows.push([n, '', 'Cucumber', sc.name, definition(sc), toLabels(sc.tags).join(';')]);
+    mapping.push([rel, sc.name, sc.kind, sc.tags.join(' ')]);
+  }
+}
+
+const BOM = '\uFEFF';
+const header = ['Issue Id', 'Issue key', 'Test type', 'Test Summary', 'Gherkin definition', 'Labels'];
+fs.writeFileSync(path.join(outDir, 'xray_import.csv'),
+  BOM + [row(header, ';'), ...rows.map((r) => row(r, ';'))].join('\r\n') + '\r\n', 'utf8');
+fs.writeFileSync(path.join(outDir, 'tag_mapping.csv'),
+  BOM + [row(['feature file', 'scenario', 'type', 'original tags'], ','), ...mapping.map((r) => row(r, ','))].join('\r\n') + '\r\n', 'utf8');
+
+const fields = [['Xray', '__xray_testId'], ['Native', '__issue_key'], ['Xray', 'xray_testtype'],
+  ['Native', 'summary'], ['Xray', 'xray_gherkin_def'], ['Native', 'labels']];
+const cfg = {
+  'config.encoding': 'UTF-8', 'config.delimiter': ';', 'config.project.from.csv': false,
+  'config.project.key': project, 'config.list.delimiter': ';',
+  'config.date.format': 'DD/MM/YYYY HH:mm', 'config.create.test.repository.folders': false,
+  'config.field.mappings': fields.map(([group, id], i) => ({ 'column.index': i, 'jira.field': { group, id, type: id === 'labels' ? 'array' : 'string' } })),
+};
+fs.writeFileSync(path.join(outDir, 'xray_import_config.json'), JSON.stringify(cfg, null, 4), 'utf8');
+
+console.log(`${files.length} feature file(s), ${n} scenario(s) -> ${outDir}`);
+warnings.forEach((w) => console.log('WARNING: ' + w));
+```

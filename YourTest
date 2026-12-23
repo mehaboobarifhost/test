@@ -1,37 +1,83 @@
 ```
+// imports needed in CommonFunctions:
+// import org.openqa.selenium.*;
+// import org.openqa.selenium.logging.LogEntry;
+// import org.openqa.selenium.logging.LogType;
+// import java.nio.file.*;
+// import java.time.Instant;
+
+public static void markLoginTime() {
+    ScenarioContext.setContext("LOGIN_TIME", String.valueOf(System.currentTimeMillis()));
+}
 
 public static void dumpSessionEvidence(String where) {
     WebDriver driver = DriverFactory.getInstance().getDriver();
     try {
-        Log.info("=== SESSION EVIDENCE @ " + where + " " + java.time.Instant.now() + " ===");
-        Log.info("URL: " + driver.getCurrentUrl());
+        Log.info("=== SESSION EVIDENCE @ " + where + " " + Instant.now() + " ===");
+        Log.info("URL: " + driver.getCurrentUrl() + " | Title: " + driver.getTitle());
+
+        try {
+            long t = Long.parseLong(String.valueOf(ScenarioContext.getContext("LOGIN_TIME")));
+            Log.info("Session age (sec): " + (System.currentTimeMillis() - t) / 1000);
+        } catch (Exception ignore) {
+            Log.info("Session age: unknown (markLoginTime not called)");
+        }
 
         List<WebElement> overlay = driver.findElements(By.cssSelector("div.timeout-overlay"));
-        Log.info("timeout-overlay present: " + !overlay.isEmpty()
-                + (overlay.isEmpty() ? "" : " text=[" + overlay.get(0).getText() + "]"));
+        Log.info("timeout-overlay present: " + !overlay.isEmpty());
+        if (!overlay.isEmpty()) {
+            Log.info("overlay text: [" + overlay.get(0).getText() + "]");
+            Log.info("overlay html: " + overlay.get(0).getAttribute("outerHTML"));
+        }
+        Log.info("login page visible: " + !driver.findElements(
+                By.xpath("//button[contains(.,'LOG IN AS EMPLOYEE')] | //input[@placeholder='Username']")).isEmpty());
 
         driver.manage().getCookies().forEach(c ->
-            Log.info("cookie " + c.getName() + " domain=" + c.getDomain() + " expiry=" + c.getExpiry()));
+                Log.info("cookie " + c.getName() + " domain=" + c.getDomain() + " expiry=" + c.getExpiry()));
 
-        driver.manage().logs().get(LogType.BROWSER).forEach(e ->
-            Log.info("BROWSER " + e.getLevel() + " " + e.getMessage()));
-
-        for (LogEntry e : driver.manage().logs().get(LogType.PERFORMANCE)) {
-            String m = e.getMessage();
-            if (m.contains("\"status\":401") || m.contains("\"status\":403")
-                    || m.matches("(?s).*(logout|signout|endsession|token|session).*")) {
-                Log.info("NET " + m.substring(0, Math.min(m.length(), 400)));
+        try {
+            for (LogEntry e : driver.manage().logs().get(LogType.BROWSER)) {
+                Log.info("BROWSER " + e.getLevel() + " " + e.getMessage());
             }
-        }
+        } catch (Exception ex) { Log.info("browser log unavailable: " + ex.getMessage()); }
+
+        try {
+            for (LogEntry e : driver.manage().logs().get(LogType.PERFORMANCE)) {
+                String m = e.getMessage();
+                if (m.contains("\"status\":401") || m.contains("\"status\":403")
+                        || m.matches("(?s).*(logout|signout|endsession|token|session).*")) {
+                    Log.info("NET " + m.substring(0, Math.min(m.length(), 400)));
+                }
+            }
+        } catch (Exception ex) { Log.info("performance log unavailable: " + ex.getMessage()); }
+
+        // ---- snapshot: same mechanism/folder as the rest of the framework ----
+        String base = System.getProperty("user.dir") + prop.getProperty("XYZ_SCREENSHOT_PATH");
+        long now = System.currentTimeMillis();
+        String pngPath = base + "SessionEvidence_" + now + ".png";
+        Log.info("Session evidence snapshot: " + pngPath);
+        CommonFunctions.takeSnapShot(driver, pngPath);
+
+        // page HTML next to it (shows the overlay markup)
+        Files.write(Paths.get(base + "SessionEvidence_" + now + ".html"),
+                driver.getPageSource().getBytes(java.nio.charset.StandardCharsets.UTF_8));
     } catch (Exception ex) {
         Log.info("dumpSessionEvidence failed: " + ex.getMessage());
     }
+}
+
+
+try {
+    wait.until(ExpectedConditions.elementToBeClickable(locator)).click();
+} catch (ElementClickInterceptedException | TimeoutException e) {
+    dumpSessionEvidence("click failed: " + locator);
+    throw e;
 }
 
 LoggingPreferences logPrefs = new LoggingPreferences();
 logPrefs.enable(LogType.BROWSER, Level.ALL);
 logPrefs.enable(LogType.PERFORMANCE, Level.ALL);
 options.setCapability("goog:loggingPrefs", logPrefs);
-options.setExperimentalOption("perfLoggingPrefs", Map.of("enableNetwork", true, "enablePage", false));
-
+options.setExperimentalOption("perfLoggingPrefs",
+        Map.of("enableNetwork", true, "enablePage", false));
 ```

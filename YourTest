@@ -1,12 +1,37 @@
-Observations
+```
 
-YYY delivers reliably on XYZ (functional, regression and UAT testing) and receives consistently positive feedback from colleagues and the project team. They describe her as pleasant to work with, calm and always willing to support others.
-She is comfortable with her workload and agreed with the feedback.
-She has started using the NOVA internal AI tools and is exploring Playwright.
+public static void dumpSessionEvidence(String where) {
+    WebDriver driver = DriverFactory.getInstance().getDriver();
+    try {
+        Log.info("=== SESSION EVIDENCE @ " + where + " " + java.time.Instant.now() + " ===");
+        Log.info("URL: " + driver.getCurrentUrl());
 
-Areas to pay attention to
+        List<WebElement> overlay = driver.findElements(By.cssSelector("div.timeout-overlay"));
+        Log.info("timeout-overlay present: " + !overlay.isEmpty()
+                + (overlay.isEmpty() ? "" : " text=[" + overlay.get(0).getText() + "]"));
 
-Independence and depth in reviews: she should take more ownership of the test approach, with less reliance on guidance.
-Test strategy and automation skills.
-The AI / Gen AI certification expectation is still open, and her AI usage and knowledge sharing need more visible evidence.
-Low visibility beyond the project team, with no client or leadership feedback on record.
+        driver.manage().getCookies().forEach(c ->
+            Log.info("cookie " + c.getName() + " domain=" + c.getDomain() + " expiry=" + c.getExpiry()));
+
+        driver.manage().logs().get(LogType.BROWSER).forEach(e ->
+            Log.info("BROWSER " + e.getLevel() + " " + e.getMessage()));
+
+        for (LogEntry e : driver.manage().logs().get(LogType.PERFORMANCE)) {
+            String m = e.getMessage();
+            if (m.contains("\"status\":401") || m.contains("\"status\":403")
+                    || m.matches("(?s).*(logout|signout|endsession|token|session).*")) {
+                Log.info("NET " + m.substring(0, Math.min(m.length(), 400)));
+            }
+        }
+    } catch (Exception ex) {
+        Log.info("dumpSessionEvidence failed: " + ex.getMessage());
+    }
+}
+
+LoggingPreferences logPrefs = new LoggingPreferences();
+logPrefs.enable(LogType.BROWSER, Level.ALL);
+logPrefs.enable(LogType.PERFORMANCE, Level.ALL);
+options.setCapability("goog:loggingPrefs", logPrefs);
+options.setExperimentalOption("perfLoggingPrefs", Map.of("enableNetwork", true, "enablePage", false));
+
+```
